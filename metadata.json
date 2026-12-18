@@ -1,0 +1,6 @@
+{
+  "name": "Cadence — Text-to-Speech Studio",
+  "description": "Type any script, choose from expressive voices and delivery styles, and hear lifelike speech with waveform playback and WAV export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

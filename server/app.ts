@@ -1,0 +1,194 @@
+import 'dotenv/config';
+import express from 'express';
+import { GoogleGenAI } from '@google/genai';
+import { buildTtsSpec } from '../src/utils/tts';
+import { createAuthRouter, requireAuthIfEnabled } from './auth';
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function extractReadableError(rawMessage: string): string {
+  try {
+    const parsed = JSON.parse(rawMessage) as {
+      error?: { message?: string };
+      message?: string;
+    };
+    const nested = parsed?.error?.message || parsed?.message;
+    if (typeof nested === 'string' && nested.trim()) {
+      return nested.trim();
+    }
+  } catch {
+    // Raw message is already plain text
+  }
+  return rawMessage;
+}
+
+function classifyGeminiError(err: unknown): { status: number; message: string } {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const cleanMessage = extractReadableError(rawMessage);
+  const lower = rawMessage.toLowerCase();
+
+  if (lower.includes('gemini_api_key is not configured')) {
+    return {
+      status: 500,
+      message:
+        'Speech synthesis is not configured yet. Please check your GEMINI_API_KEY in Settings > Secrets.',
+    };
+  }
+  if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('403')) {
+    return {
+      status: 403,
+      message:
+        'Speech synthesis could not authenticate with the Gemini API. Please check your API key in Settings > Secrets.',
+    };
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    return {
+      status: 429,
+      message:
+        'Voice synthesis rate limit reached. Please wait a moment and try again, or check your quota in Settings > Secrets.',
+    };
+  }
+  if (lower.includes('not_found') || lower.includes('404')) {
+    return {
+      status: 404,
+      message: 'The requested speech model was not found. Please try again shortly.',
+    };
+  }
+  if (lower.includes('invalid_argument') || lower.includes('400')) {
+    return {
+      status: 400,
+      message: cleanMessage || 'The speech request parameters were invalid.',
+    };
+  }
+  return {
+    status: 502,
+    message: cleanMessage || 'Failed to synthesize speech. Please try again.',
+  };
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Builds the Express app with every /api route. Shared by the local server
+ * (server.ts) and the Vercel serverless function (api/index.js).
+ */
+export function createApp() {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.use('/api/auth', createAuthRouter());
+
+  app.post('/api/tts', requireAuthIfEnabled, async (req, res) => {
+    const body = req.body ?? {};
+    const text = typeof body.text === 'string' ? body.text : '';
+    const voiceName = typeof body.voiceName === 'string' ? body.voiceName : 'Kore';
+    const styleId = typeof body.styleId === 'string' ? body.styleId : 'natural';
+    const customStyleNote =
+      typeof body.customStyleNote === 'string' ? body.customStyleNote : '';
+
+    let spec;
+    try {
+      spec = buildTtsSpec({ text, voiceName, styleId, customStyleNote });
+    } catch (validationErr) {
+      const msg =
+        validationErr instanceof Error ? validationErr.message : 'Invalid script input.';
+      res.status(400).json({ error: msg });
+      return;
+    }
+
+    let ai: GoogleGenAI;
+    try {
+      ai = getGeminiClient();
+    } catch (configErr) {
+      const classified = classifyGeminiError(configErr);
+      res.status(classified.status).json({ error: classified.message });
+      return;
+    }
+
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model: spec.model,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: spec.text,
+                  speechMetadata: {
+                    style: spec.appliedStyle,
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: spec.voiceName,
+                },
+              },
+            },
+          },
+        });
+
+        const part = response.candidates?.[0]?.content?.parts?.find(
+          (p) => p.inlineData?.data
+        );
+        const audioBase64 = part?.inlineData?.data;
+        const mimeType = part?.inlineData?.mimeType || 'audio/wav';
+
+        if (!audioBase64) {
+          throw new Error('The speech engine returned an empty audio response.');
+        }
+
+        res.json({
+          audioBase64,
+          mimeType,
+          modelUsed: spec.model,
+          voiceName: spec.voiceName,
+          appliedStyle: spec.appliedStyle,
+        });
+        return;
+      } catch (err) {
+        lastError = err;
+        const classified = classifyGeminiError(err);
+        const isTransient = classified.status === 502 || classified.status === 503;
+        if (attempt === 0 && isTransient) {
+          await sleep(600);
+          continue;
+        }
+        res.status(classified.status).json({ error: classified.message });
+        return;
+      }
+    }
+
+    const classified = classifyGeminiError(lastError);
+    res.status(classified.status).json({ error: classified.message });
+  });
+
+  return app;
+}
