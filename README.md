@@ -30,7 +30,7 @@ The app supports "Sign in with Google" (Google Identity Services). Users sign in
 3. Set these in `.env.local` (or the Secrets panel in AI Studio):
    - `GOOGLE_CLIENT_ID` – the client ID from step 1
    - `SESSION_SECRET` – a long random string (see `.env.example`)
-   - `REQUIRE_AUTH=true` – *optional*; makes speech generation require sign-in. By default sign-in is optional.
+   - `REQUIRE_AUTH=true` – *optional*; makes speech generation and transcription require sign-in. By default sign-in is optional.
 4. Install the new dependency (`google-auth-library`) and restart: `npm install && npm run dev`
 
 If `GOOGLE_CLIENT_ID` is not set, the sign-in button is hidden and the app behaves exactly as before.
@@ -56,3 +56,13 @@ The Express API runs on Vercel as a single serverless function (`api/index.js`),
 - `api/index.js` is generated from `server/` code. After changing anything in `server/` or `src/utils/tts.ts`, run `npm run build:api` and commit the result.
 - Vercel limits a function's response to ~4.5 MB. Speech is returned as base64 audio, so very long scripts (roughly more than a minute of audio) can fail on Vercel. Keep scripts short, or lower `MAX_SCRIPT_CHARS` in `src/data/voices.ts`.
 - Function timeout is set to 60s in `vercel.json`.
+
+## Speech to text
+
+The Script Studio has a **Dictate** button (records from the microphone) and a **Transcribe audio file** button (MP3, M4A, WAV, OGG/WebM, AAC, FLAC). Audio is sent to `POST /api/transcribe`, transcribed by Gemini in the language that is spoken, and inserted into the script at the cursor, ready to be spoken in any voice.
+
+- Uses the same `GEMINI_API_KEY`. The model defaults to `gemini-3.8-flash`; set `GEMINI_TRANSCRIBE_MODEL` to use another Gemini model that accepts audio.
+- Limits: 3 MB per clip (about 3 minutes of MP3) and 5 minutes per microphone recording. The cap keeps requests under Vercel's ~4.5 MB body limit; raise `MAX_AUDIO_BYTES` in `src/data/transcribe.ts` when self-hosting.
+- Recording needs HTTPS (or `localhost`) and microphone permission.
+- Anyone who can open the site can use your Gemini quota through this endpoint. Set `REQUIRE_AUTH=true` to restrict it to signed-in users.
+- After changing server code, run `npm run build:api` and commit `api/index.js` (Vercel serves that bundle).

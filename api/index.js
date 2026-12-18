@@ -171,6 +171,26 @@ function buildTtsSpec(params) {
   };
 }
 
+// src/data/transcribe.ts
+var MAX_AUDIO_BYTES = 3 * 1024 * 1024;
+var ACCEPTED_AUDIO_TYPES = [
+  "audio/webm",
+  "audio/ogg",
+  "audio/mp4",
+  "audio/m4a",
+  "audio/x-m4a",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/aac",
+  "audio/flac"
+];
+function normalizeAudioMime(mime) {
+  const base = mime.split(";")[0].trim().toLowerCase();
+  return ACCEPTED_AUDIO_TYPES.includes(base) ? base : null;
+}
+
 // server/auth.ts
 import crypto from "node:crypto";
 import express from "express";
@@ -246,7 +266,7 @@ function requireAuthIfEnabled(req, res, next) {
     return;
   }
   if (!getSessionUser(req)) {
-    res.status(401).json({ error: "Please sign in with Google to generate speech." });
+    res.status(401).json({ error: "Please sign in with Google to use this feature." });
     return;
   }
   next();
@@ -341,50 +361,128 @@ function extractReadableError(rawMessage) {
   }
   return rawMessage;
 }
-function classifyGeminiError(err) {
+function classifyGeminiError(err, task = "synthesis") {
+  const isTranscription = task === "transcription";
   const rawMessage = err instanceof Error ? err.message : String(err);
   const cleanMessage = extractReadableError(rawMessage);
   const lower = rawMessage.toLowerCase();
   if (lower.includes("gemini_api_key is not configured")) {
     return {
       status: 500,
-      message: "Speech synthesis is not configured yet. Please check your GEMINI_API_KEY in Settings > Secrets."
+      message: `${isTranscription ? "Transcription" : "Speech synthesis"} is not configured yet. Please check your GEMINI_API_KEY in Settings > Secrets.`
     };
   }
   if (lower.includes("api_key_invalid") || lower.includes("permission_denied") || lower.includes("403")) {
     return {
       status: 403,
-      message: "Speech synthesis could not authenticate with the Gemini API. Please check your API key in Settings > Secrets."
+      message: `${isTranscription ? "Transcription" : "Speech synthesis"} could not authenticate with the Gemini API. Please check your API key in Settings > Secrets.`
     };
   }
   if (lower.includes("resource_exhausted") || lower.includes("429") || lower.includes("quota")) {
     return {
       status: 429,
-      message: "Voice synthesis rate limit reached. Please wait a moment and try again, or check your quota in Settings > Secrets."
+      message: `${isTranscription ? "Transcription" : "Voice synthesis"} rate limit reached. Please wait a moment and try again, or check your quota in Settings > Secrets.`
     };
   }
   if (lower.includes("not_found") || lower.includes("404")) {
     return {
       status: 404,
-      message: "The requested speech model was not found. Please try again shortly."
+      message: isTranscription ? "The transcription model was not found. Set GEMINI_TRANSCRIBE_MODEL to a Gemini model that accepts audio input." : "The requested speech model was not found. Please try again shortly."
     };
   }
   if (lower.includes("invalid_argument") || lower.includes("400")) {
     return {
       status: 400,
-      message: cleanMessage || "The speech request parameters were invalid."
+      message: cleanMessage || (isTranscription ? "The audio could not be read. Try a different recording or file." : "The speech request parameters were invalid.")
     };
   }
   return {
     status: 502,
-    message: cleanMessage || "Failed to synthesize speech. Please try again."
+    message: cleanMessage || (isTranscription ? "Failed to transcribe audio. Please try again." : "Failed to synthesize speech. Please try again.")
   };
 }
 async function sleep(ms) {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
+var TRANSCRIBE_MODEL = process.env.GEMINI_TRANSCRIBE_MODEL?.trim() || "gemini-3.8-flash";
+var NO_SPEECH_MARKER = "[no speech]";
+var TRANSCRIBE_PROMPT = [
+  "Transcribe the speech in this audio exactly as spoken.",
+  "Write it in the language that is spoken; do not translate.",
+  "Add natural punctuation and paragraph breaks.",
+  "Do not add speaker labels, timestamps, notes or any commentary.",
+  `If there is no intelligible speech, reply with exactly ${NO_SPEECH_MARKER}`
+].join(" ");
+var MAX_AUDIO_BASE64_CHARS = Math.ceil(MAX_AUDIO_BYTES * 4 / 3) + 8;
 function createApp() {
   const app = express2();
+  app.post(
+    "/api/transcribe",
+    express2.json({ limit: "6mb" }),
+    requireAuthIfEnabled,
+    async (req, res) => {
+      const body = req.body ?? {};
+      const audioBase64 = typeof body.audioBase64 === "string" ? body.audioBase64 : "";
+      const mimeType = normalizeAudioMime(typeof body.mimeType === "string" ? body.mimeType : "");
+      if (!audioBase64) {
+        res.status(400).json({ error: "No audio was received." });
+        return;
+      }
+      if (!mimeType) {
+        res.status(400).json({
+          error: "This audio format is not supported. Use WebM, OGG, MP3, M4A, WAV, AAC or FLAC."
+        });
+        return;
+      }
+      if (audioBase64.length > MAX_AUDIO_BASE64_CHARS) {
+        res.status(413).json({
+          error: `Audio is larger than ${Math.round(MAX_AUDIO_BYTES / (1024 * 1024))} MB. Use a shorter recording.`
+        });
+        return;
+      }
+      let ai;
+      try {
+        ai = getGeminiClient();
+      } catch (configErr) {
+        const classified2 = classifyGeminiError(configErr, "transcription");
+        res.status(classified2.status).json({ error: classified2.message });
+        return;
+      }
+      let lastError = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const response = await ai.models.generateContent({
+            model: TRANSCRIBE_MODEL,
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { text: TRANSCRIBE_PROMPT },
+                  { inlineData: { mimeType, data: audioBase64 } }
+                ]
+              }
+            ]
+          });
+          const raw = (response.text ?? "").trim();
+          const text = raw.toLowerCase() === NO_SPEECH_MARKER ? "" : raw;
+          res.json({ text, modelUsed: TRANSCRIBE_MODEL });
+          return;
+        } catch (err) {
+          lastError = err;
+          const classified2 = classifyGeminiError(err, "transcription");
+          const isTransient = classified2.status === 502 || classified2.status === 503;
+          if (attempt === 0 && isTransient) {
+            await sleep(600);
+            continue;
+          }
+          res.status(classified2.status).json({ error: classified2.message });
+          return;
+        }
+      }
+      const classified = classifyGeminiError(lastError, "transcription");
+      res.status(classified.status).json({ error: classified.message });
+    }
+  );
   app.use(express2.json({ limit: "1mb" }));
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
@@ -472,6 +570,19 @@ function createApp() {
     const classified = classifyGeminiError(lastError);
     res.status(classified.status).json({ error: classified.message });
   });
+  app.use(
+    (err, _req, res, next) => {
+      if (err?.type === "entity.too.large") {
+        res.status(413).json({ error: "That upload is too large. Use a shorter recording." });
+        return;
+      }
+      if (err?.type === "entity.parse.failed") {
+        res.status(400).json({ error: "The request could not be read." });
+        return;
+      }
+      next(err);
+    }
+  );
   return app;
 }
 

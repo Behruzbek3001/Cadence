@@ -21,6 +21,8 @@ import {
 import { base64ToAudioBlobUrl, decodeAudioMetrics } from './utils/audio';
 import { TopBar } from './components/TopBar';
 import { AccountMenu } from './components/AccountMenu';
+import { TranscribeControls } from './components/TranscribeControls';
+import { useTranscription } from './hooks/useTranscription';
 import { useAuth } from './hooks/useAuth';
 import { AudioPlayerDeck } from './components/AudioPlayerDeck';
 import { ExportMenu } from './components/ExportMenu';
@@ -58,11 +60,16 @@ export default function App() {
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const scriptTextRef = useRef<string>(scriptText);
   const takesRef = useRef<SpeechTake[]>([]);
 
   useEffect(() => {
     takesRef.current = takes;
   }, [takes]);
+
+  useEffect(() => {
+    scriptTextRef.current = scriptText;
+  }, [scriptText]);
 
   // Surface Google sign-in failures in the same banner used for other errors
   useEffect(() => {
@@ -345,6 +352,33 @@ export default function App() {
     }, 0);
   }, [scriptText]);
 
+  // Inserts a transcript at the caret (or the end), adding a space so words don't run together.
+  const handleInsertTranscript = useCallback((text: string) => {
+    const textarea = textareaRef.current;
+    const current = scriptTextRef.current;
+    const start = Math.min(textarea?.selectionStart ?? current.length, current.length);
+    const end = Math.min(textarea?.selectionEnd ?? current.length, current.length);
+    const before = current.slice(0, start);
+    const after = current.slice(end);
+    const needsSpaceBefore = before.length > 0 && !/\s$/.test(before);
+    const needsSpaceAfter = after.length > 0 && !/^\s/.test(after);
+    const insertion = `${needsSpaceBefore ? ' ' : ''}${text}${needsSpaceAfter ? ' ' : ''}`;
+    const caret = before.length + insertion.length;
+
+    scriptTextRef.current = `${before}${insertion}${after}`;
+    setScriptText(scriptTextRef.current);
+    setValidationError(null);
+    setApiError(null);
+    setTimeout(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(caret, caret);
+    }, 0);
+  }, []);
+
+  const transcription = useTranscription(handleInsertTranscript);
+
   const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       event.preventDefault();
@@ -446,6 +480,17 @@ export default function App() {
                     <span>~{estSeconds}s</span>
                   </div>
                 </div>
+
+                {/* Speech to text: dictate or upload audio, transcript is inserted into the script */}
+                <TranscribeControls
+                  status={transcription.status}
+                  elapsed={transcription.elapsed}
+                  error={transcription.error}
+                  notice={transcription.notice}
+                  onStartRecording={() => void transcription.startRecording()}
+                  onStopRecording={transcription.stopRecording}
+                  onPickFile={(file) => void transcription.transcribeFile(file)}
+                />
 
                 {/* Sample script selector */}
                 <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 mb-4">

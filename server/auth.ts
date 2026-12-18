@@ -124,7 +124,7 @@ export function requireAuthIfEnabled(req: Request, res: Response, next: NextFunc
     return;
   }
   if (!getSessionUser(req)) {
-    res.status(401).json({ error: 'Please sign in with Google to generate speech.' });
+    res.status(401).json({ error: 'Please sign in with Google to use this feature.' });
     return;
   }
   next();
